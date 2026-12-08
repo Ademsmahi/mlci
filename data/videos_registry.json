@@ -1,0 +1,211 @@
+{
+  "version": "1.0",
+  "videos": [
+    {
+      "video_id": "fcc_short_1",
+      "title": "Floating-Point Precision & Payment System Bugs",
+      "duration_tier": "Short",
+      "duration_sec": 480.0,
+      "video_path": "data/videos/fcc_short_1.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 185.0,
+          "summary": "Historical overview of floating-point rounding bugs in early payment systems."
+        },
+        {
+          "start_sec": 185.0,
+          "end_sec": 340.0,
+          "summary": "IEEE 754 binary representation walkthrough and why 0.1 + 0.2 != 0.3."
+        },
+        {
+          "start_sec": 340.0,
+          "end_sec": 480.0,
+          "summary": "Fixing financial calculations using integer cents and Python Decimal."
+        }
+      ],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_short_2",
+      "title": "Big O Notation in 8 Minutes",
+      "duration_tier": "Short",
+      "duration_sec": 495.0,
+      "video_path": "data/videos/fcc_short_2.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 120.0,
+          "summary": "Motivation for asymptotic complexity and hardware-independent runtime analysis."
+        },
+        {
+          "start_sec": 120.0,
+          "end_sec": 310.0,
+          "summary": "Comparing O(1), O(log n), O(n), and O(n^2) with array and binary search examples."
+        },
+        {
+          "start_sec": 310.0,
+          "end_sec": 495.0,
+          "summary": "Space complexity trade-offs and simplifying dominant terms."
+        }
+      ],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_short_3",
+      "title": "Git Rebase vs Merge Visualized",
+      "duration_tier": "Short",
+      "duration_sec": 420.0,
+      "video_path": "data/videos/fcc_short_3.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_short_4",
+      "title": "HTTP/3 and QUIC Protocol Crash Course",
+      "duration_tier": "Short",
+      "duration_sec": 560.0,
+      "video_path": "data/videos/fcc_short_4.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_medium_1",
+      "title": "Docker & Containers Full Beginner Walkthrough",
+      "duration_tier": "Medium",
+      "duration_sec": 1140.0,
+      "video_path": "data/videos/fcc_medium_1.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 240.0,
+          "summary": "Virtual machines vs containers: OS kernel sharing and isolation."
+        },
+        {
+          "start_sec": 240.0,
+          "end_sec": 610.0,
+          "summary": "Writing a multi-stage Dockerfile for a Python Flask microservice."
+        },
+        {
+          "start_sec": 610.0,
+          "end_sec": 920.0,
+          "summary": "Managing volumes, port mapping, and bridge networks via CLI."
+        },
+        {
+          "start_sec": 920.0,
+          "end_sec": 1140.0,
+          "summary": "Orchestrating app and Postgres services with Docker Compose."
+        }
+      ],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_medium_2",
+      "title": "SQL Indexing & Query Planner Deep Dive",
+      "duration_tier": "Medium",
+      "duration_sec": 1320.0,
+      "video_path": "data/videos/fcc_medium_2.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_medium_3",
+      "title": "JWT Authentication & Refresh Token Security",
+      "duration_tier": "Medium",
+      "duration_sec": 1080.0,
+      "video_path": "data/videos/fcc_medium_3.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_medium_4",
+      "title": "Asyncio in Python: Event Loops & Coroutines",
+      "duration_tier": "Medium",
+      "duration_sec": 1440.0,
+      "video_path": "data/videos/fcc_medium_4.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_long_1",
+      "title": "PyTorch Transformers From Scratch",
+      "duration_tier": "Long",
+      "duration_sec": 2820.0,
+      "video_path": "data/videos/fcc_long_1.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [
+        {
+          "start_sec": 0.0,
+          "end_sec": 480.0,
+          "summary": "Tokenization, embeddings, and sinusoidal positional encoding implementation."
+        },
+        {
+          "start_sec": 480.0,
+          "end_sec": 1260.0,
+          "summary": "Scaled dot-product attention and multi-head self-attention tensor shapes."
+        },
+        {
+          "start_sec": 1260.0,
+          "end_sec": 2040.0,
+          "summary": "Encoder-decoder residual connections, LayerNorm, and causal masking."
+        },
+        {
+          "start_sec": 2040.0,
+          "end_sec": 2820.0,
+          "summary": "Training loop, cross-entropy loss, and greedy decoding inference."
+        }
+      ],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_long_2",
+      "title": "System Design: Distributed Rate Limiter & Cache",
+      "duration_tier": "Long",
+      "duration_sec": 2580.0,
+      "video_path": "data/videos/fcc_long_2.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_long_3",
+      "title": "FastAPI + PostgreSQL Production Backend Course",
+      "duration_tier": "Long",
+      "duration_sec": 3240.0,
+      "video_path": "data/videos/fcc_long_3.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    },
+    {
+      "video_id": "fcc_long_4",
+      "title": "Kubernetes Architecture, Pods, Services & Ingress",
+      "duration_tier": "Long",
+      "duration_sec": 3000.0,
+      "video_path": "data/videos/fcc_long_4.mp4",
+      "source_type": "seed",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-08T00:00:00Z"
+    }
+  ]
+}
