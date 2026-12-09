@@ -8,6 +8,7 @@ from typing import Any
 
 import streamlit as st
 
+from agents.event_recognition_agent import recognize_fine_events
 from agents.schemas import VALID_FOCUSES
 from agents.segmentation_agent import segment_video_coarse
 from models.qwen_baseline import (
@@ -42,34 +43,25 @@ def _init_session_state() -> None:
         st.session_state.results_by_video = {}
     if "agent1_by_video" not in st.session_state:
         st.session_state.agent1_by_video = {}
+    if "agent2_by_video" not in st.session_state:
+        st.session_state.agent2_by_video = {}
     if "yt_preview" not in st.session_state:
         st.session_state.yt_preview = None
 
 
-def _load_cached_result_if_present(video_id: str) -> dict[str, Any] | None:
-    if video_id in st.session_state.results_by_video:
-        return st.session_state.results_by_video[video_id]
-    cached_path = Path(DEFAULT_RESULTS_DIR) / f"baseline_{video_id}.json"
+def _load_cached_json(
+    cache_dict: dict[str, Any],
+    video_id: str,
+    filename: str,
+) -> dict[str, Any] | None:
+    if video_id in cache_dict:
+        return cache_dict[video_id]
+    cached_path = Path(DEFAULT_RESULTS_DIR) / filename
     if cached_path.exists():
         try:
             with cached_path.open("r", encoding="utf-8") as fh:
                 data = json.load(fh)
-            st.session_state.results_by_video[video_id] = data
-            return data
-        except Exception:
-            return None
-    return None
-
-
-def _load_cached_agent1_if_present(video_id: str) -> dict[str, Any] | None:
-    if video_id in st.session_state.agent1_by_video:
-        return st.session_state.agent1_by_video[video_id]
-    cached_path = Path(DEFAULT_RESULTS_DIR) / f"agent1_segments_{video_id}.json"
-    if cached_path.exists():
-        try:
-            with cached_path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            st.session_state.agent1_by_video[video_id] = data
+            cache_dict[video_id] = data
             return data
         except Exception:
             return None
@@ -351,6 +343,45 @@ def _render_sidebar(videos: list[dict[str, Any]], device_info: dict[str, Any]) -
             key="cfg_agent1_min_conf",
         )
 
+        st.divider()
+        st.subheader("🔬 Agent 2: Fine Recognition Settings")
+        st.slider(
+            "Fine Sample FPS",
+            min_value=1.0,
+            max_value=4.0,
+            value=2.0,
+            step=0.5,
+            key="cfg_agent2_fps",
+        )
+        st.slider(
+            "Max Keyframes / Window",
+            min_value=8,
+            max_value=32,
+            value=16,
+            step=4,
+            key="cfg_agent2_max_frames",
+        )
+        st.slider(
+            "Boundary Padding (sec)",
+            min_value=0.0,
+            max_value=8.0,
+            value=4.0,
+            step=1.0,
+            key="cfg_agent2_pad",
+        )
+        fine_pixel_choices = {
+            "336 x 336 (Fine Default)": 336 * 336,
+            "448 x 448 (High Detail)": 448 * 448,
+            "256 x 256 (Fast)": 256 * 256,
+        }
+        fine_pixel_label = st.selectbox(
+            "Fine Pixels per Frame",
+            list(fine_pixel_choices.keys()),
+            index=0,
+            key="cfg_agent2_pixel_label",
+        )
+        st.session_state.cfg_agent2_max_pixels = fine_pixel_choices[fine_pixel_label]
+
     return selected_video
 
 
@@ -422,6 +453,45 @@ def _render_agent1_windows(
                     st.rerun()
 
 
+def _render_agent2_events(
+    events: list[dict[str, Any]],
+    video_id: str,
+) -> None:
+    if not events:
+        st.info("No fine-grained events extracted yet.")
+        return
+    for idx, ev in enumerate(events):
+        start_sec = float(ev.get("start_sec", 0.0))
+        end_sec = float(ev.get("end_sec", start_sec))
+        actions = ev.get("actions") or []
+        objects = ev.get("key_objects_or_code") or []
+        with st.container(border=True):
+            c_txt, c_btn = st.columns([4, 1])
+            with c_txt:
+                st.markdown(
+                    f"**`{ev.get('event_id', idx)}`** ({ev.get('source_window_id', '?')}) · "
+                    f"**`{format_timestamp(start_sec)} – {format_timestamp(end_sec)}`** · "
+                    f"`{ev.get('step_type', 'demonstration')}`"
+                )
+                st.markdown(f"**{ev.get('event_title', '')}**")
+                if objects:
+                    st.caption("Tools / Code: " + " · ".join(f"`{o}`" for o in objects))
+                for act in actions:
+                    st.markdown(f"- {act}")
+                st.caption(
+                    f"Confidence: `{ev.get('confidence', 0.0):.2f}` | "
+                    f"Frames used: `{ev.get('frames_used', 0)}`"
+                )
+            with c_btn:
+                if st.button(
+                    f"▶ {format_timestamp(start_sec)}",
+                    key=f"seek_a2_{video_id}_{idx}",
+                    use_container_width=True,
+                ):
+                    st.session_state.seek_time = int(start_sec)
+                    st.rerun()
+
+
 def main() -> None:
     _init_session_state()
     device_info = get_runtime_device_info()
@@ -430,7 +500,7 @@ def main() -> None:
     st.title("🎬 Agentic Video Summarization Workbench")
     st.caption(
         "Comparing Monolithic `Qwen2.5-VL-7B-Instruct` against the 3-Agent Pipeline "
-        "(Agent 1: Coarse Temporal Grounding & Segmentation active)."
+        "(Agent 1: Coarse Segmentation & Agent 2: Fine Event/Action Recognition active)."
     )
 
     _render_add_video_drawer()
@@ -441,8 +511,15 @@ def main() -> None:
         return
 
     video_id = selected["video_id"]
-    cached_result = _load_cached_result_if_present(video_id)
-    cached_agent1 = _load_cached_agent1_if_present(video_id)
+    cached_result = _load_cached_json(
+        st.session_state.results_by_video, video_id, f"baseline_{video_id}.json"
+    )
+    cached_agent1 = _load_cached_json(
+        st.session_state.agent1_by_video, video_id, f"agent1_segments_{video_id}.json"
+    )
+    cached_agent2 = _load_cached_json(
+        st.session_state.agent2_by_video, video_id, f"agent2_events_{video_id}.json"
+    )
 
     col_left, col_right = st.columns([1.1, 1.0], gap="large")
 
@@ -478,10 +555,10 @@ def main() -> None:
             key=f"query_{video_id}",
         )
 
-        btn_base, btn_a1 = st.columns(2)
+        btn_base, btn_a1, btn_a2 = st.columns(3)
         with btn_base:
             if st.button(
-                "🚀 Run Monolithic Baseline (Qwen2.5-VL-7B)",
+                "🚀 Run Monolithic Baseline",
                 type="primary",
                 use_container_width=True,
             ):
@@ -505,7 +582,7 @@ def main() -> None:
 
         with btn_a1:
             if st.button(
-                "🧩 Run Agent 1: Coarse Segmentation",
+                "🧩 Run Agent 1: Coarse",
                 use_container_width=True,
             ):
                 with st.spinner("Running Agent 1 (visual + speech coarse segmentation)..."):
@@ -526,6 +603,45 @@ def main() -> None:
                     except Exception as exc:
                         st.error(f"Agent 1 failed: {exc}")
 
+        with btn_a2:
+            if st.button(
+                "🔬 Run Agent 2: Fine Pass",
+                use_container_width=True,
+            ):
+                with st.spinner("Running Agent 2 (dense keyframe & action recognition)..."):
+                    try:
+                        a1_input = cached_agent1
+                        if a1_input is None:
+                            a1_input = segment_video_coarse(
+                                video_path=raw_path,
+                                user_query=user_query,
+                                focus=str(st.session_state.get("cfg_agent1_focus", "practical_demos")),
+                                video_id=video_id,
+                                duration_sec=selected.get("duration_sec"),
+                                sample_fps=float(st.session_state.get("cfg_agent1_fps", 1.0)),
+                                min_confidence=float(st.session_state.get("cfg_agent1_min_conf", 0.30)),
+                                ground_truth_events=selected.get("ground_truth_events"),
+                            )
+                            st.session_state.agent1_by_video[video_id] = a1_input
+                            cached_agent1 = a1_input
+
+                        a2_result = recognize_fine_events(
+                            agent1_result=a1_input,
+                            video_path=raw_path,
+                            video_id=video_id,
+                            fine_fps=float(st.session_state.get("cfg_agent2_fps", 2.0)),
+                            max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 16)),
+                            max_pixels=int(st.session_state.get("cfg_agent2_max_pixels", 336 * 336)),
+                            pad_sec=float(st.session_state.get("cfg_agent2_pad", 4.0)),
+                            force_cpu_mode=bool(st.session_state.get("cfg_force_mock", False)),
+                            ground_truth_events=selected.get("ground_truth_events"),
+                        )
+                        st.session_state.agent2_by_video[video_id] = a2_result
+                        cached_agent2 = a2_result
+                        st.success("Agent 2 fine recognition complete!")
+                    except Exception as exc:
+                        st.error(f"Agent 2 failed: {exc}")
+
     with col_right:
         st.subheader("📋 Event Predictions & Evaluation")
         if cached_result:
@@ -534,8 +650,14 @@ def main() -> None:
             m2.metric("Peak VRAM", f"{cached_result.get('peak_vram_gb', 0)} GB")
             m3.metric("Predicted Events", len(cached_result.get("events", [])))
 
-        tab_pred, tab_a1, tab_gt, tab_json = st.tabs(
-            ["Predicted Events", "Agent 1: Coarse Windows", "Ground Truth", "Standardized JSON"]
+        tab_pred, tab_a1, tab_a2, tab_gt, tab_json = st.tabs(
+            [
+                "Predicted Events",
+                "Agent 1: Coarse Windows",
+                "Agent 2: Fine Events",
+                "Ground Truth",
+                "Standardized JSON",
+            ]
         )
 
         with tab_pred:
@@ -569,7 +691,35 @@ def main() -> None:
                     mime="application/json",
                 )
             else:
-                st.info("Click **Run Agent 1: Coarse Segmentation** to inspect candidate windows.")
+                st.info("Click **Run Agent 1: Coarse** to inspect candidate windows.")
+
+        with tab_a2:
+            if cached_agent2:
+                a2_m1, a2_m2, a2_m3, a2_m4 = st.columns(4)
+                a2_m1.metric("Fine Events", len(cached_agent2.get("events", [])))
+                a2_m2.metric(
+                    "Frames Inspected",
+                    f"{cached_agent2.get('frames_inspected', 0)} / {cached_agent2.get('raw_frames_scanned', 0)}",
+                )
+                a2_m3.metric("Fine Time", f"{cached_agent2.get('inference_time_sec', 0)} s")
+                a2_m4.metric("Peak VRAM", f"{cached_agent2.get('peak_vram_gb', 0)} GB")
+                st.caption(
+                    f"Mode: `{cached_agent2.get('inference_mode', 'N/A')}` | "
+                    f"Windows inspected: `{cached_agent2.get('windows_inspected', 0)}` "
+                    f"({cached_agent2.get('total_window_duration_sec', 0)} s total)"
+                )
+                for warn_msg in cached_agent2.get("warnings", []):
+                    st.warning(warn_msg)
+                _render_agent2_events(cached_agent2.get("events", []), video_id)
+                a2_json = json.dumps(cached_agent2, indent=2, ensure_ascii=False)
+                st.download_button(
+                    label="⬇️ Download Agent 2 Events JSON",
+                    data=a2_json,
+                    file_name=f"agent2_events_{video_id}.json",
+                    mime="application/json",
+                )
+            else:
+                st.info("Click **Run Agent 2: Fine Pass** to extract detailed steps and actions.")
 
         with tab_gt:
             gt_events = selected.get("ground_truth_events", [])
