@@ -1,0 +1,8 @@
+pip install -r requirements.txt
+winget install Gyan.FFmpeg
+
+To run the streamlit app:
+python -m streamlit run app.py
+
+to download a video to test:
+python -m utils.video_manager "https://www.youtube.com/watch?v=Gjnup-PuquQ" -o "data/videos/docker_100s_audio.mp4"

@@ -1,0 +1,105 @@
+We are building a multi-agent video analysis system. The goal is to analyze a video, identify its important parts, and eventually let other agents examine those parts in more detail.
+
+Agent 1 (Temporal Grounding & Segmentation — Coarse Pass)
+Identifies possible scene boundaries, analyzes speech, assigns scores and tags, and selects interesting windows.
+Only the relevant intervals are passed to Agent 2 for more detailed analysis.
+
+What problem does it solve?
+Imagine Agent 1 sends information to Agent 2 like this:
+I found an interesting coding demonstration around minute 5. It seems to involve Python.
+This is understandable to a human, but problematic for another software component.
+Why?
+Because the format is unpredictable. Agent 2 would have to interpret text and guess the exact timestamps.
+Instead, you define a strict structure that every agent must follow.
+
+for this schemas.py defines three important data structures:
+TranscriptChunk: Represents a small portion of the video's transcript.
+CandidateWindow: Represents a potentially interesting part of the video.
+SegmentationResult: Represents the complete output of Agent 1.
+
+VALID_FOCUSES and VALID_BRIEF_TAGS are defined vocabularies, the later defines the types of content that the system recognizes, Instead of allowing every agent to invent its own labels, you enforce a consistent vocabulary.
+
+
+1. Visual Boundary Detection
+
+detect_visual_boundaries(): A visual boundary is a point in the video where the displayed content changes significantly.
+The system needs to identify approximately when these transitions happen.
+We chose OpenCV instead of a Vision-Language Model. Because detecting visual changes is much cheaper than asking a large AI model to understand every frame.
+
+Our default sampling rate is: frame=1.0; At 1 FPS, the system examines approximately one frame per second. a video that is 10 minutes long will yield 600 frame (rather than analyzing 30 or 60fps)
+
+cv2.VideoCapture.grab() allows OpenCV to advance through the video without fully decoding and retrieving every intermediate frame.
+
+we resize each sampled frame to: 160 x 90 Because we don't need high-resolution images to detect whether the screen changed.
+
+Then we compare two consecutive frames
+the implementation combines two methods:
+1. HSV (Hue, Saturation, Value) histogram distance. (Hue: The actual color, such as red, green or blue/ Saturation: How intense or vivid the color is./ Value: How bright or dark the color is.)
+Unlike directly comparing RGB pixel values, HSV allows us to describe the overall color distribution of an image. When you compare raw RGB values, a shadow or brighter lamp shifts all three numbers (Red, Green, Blue) at once
+color distribution contributes 65% to the combined visual change score.
+2. Grayscale mean absolute difference.
+This method focuses on pixel intensity rather than color. we convert both images into grayscale. Each pixel now represents a brightness value. Then calculate the absolute difference between corresponding pixels
+*
+HSV detects changes in overall color composition.
+Grayscale detects changes in layout, brightness and spatial content.
+
+After this we have a sequence of visual change scores. we just need to identify the significant peaks. the threshhold is: T= μ + 1.25σ
+Any sufficiently strong peak above this threshold becomes a potential scene boundary.
+we used an adaptive threshold instead of a fixed value a video with a static presentation has relatively few visual changes so fixed threshold might work well for one video but poorly for another.
+
+
+2. Transcript Resolution:
+
+Imagine a programming instructor keeps the same code editor open for five minutes. Visually, nothing significant changes. But verbally, the instructor says different things such as test, error, quiz etc
+These sentences indicate different activities even though the screen remains similar. This is why we combine visual analysis with speech information.
+
+the transcript resolver obtain the video's transcript without requiring an external transcription service every time.
+If another component already provides transcript information, Agent 1 uses it directly.
+If we analyzed a video yesterday. We use the Cached transcript in results/transcript.json
+If no transcript exists, the system tries to generate one using: faster-whisper/openai-whisper the tiny model. Whisper is an Automatic Speech Recognition (ASR) system. and it provides timestamps alongside text.
+If Offline, the fallback is: generating a deterministic metadata/duration stub. it doesn't provide real speech understanding.
+
+
+3. Visual + Speech Fusion
+Cutpoints are timestamps that divide a video into smaller sections. it is a Combined set of candidate cutpoints. (Visual OR audio)
+
+After dividing the video, Agent 1 has several candidate windows. But not every window is interesting.
+the mechanism to evaluate and categorize these windows: _score_and_tag_window().
+using a lexicon (simply a collection of keywords associated with a particular category)
+query keyword overlap: User query: "Explain how to train a neural network" -> Query keywords: {train, neural, network} -> Window transcript: "We will train the neural network using our dataset" -> Window keywords: {train, neural, network, dataset}
+Intra-window visual dynamics (actions in a specific candidate window)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
