@@ -5,8 +5,8 @@ Workbench comparing a **Monolithic Video-Language Model (`Qwen/Qwen2.5-VL-7B-Ins
 ## Pipeline Status
 - **Phase 1 Baseline (Complete):** Monolithic `Qwen2.5-VL-7B-Instruct` + Offline Mock Mode ([models/qwen_baseline.py](models/qwen_baseline.py)).
 - **Agent 1 — Temporal Grounding & Segmentation, Coarse Pass (Complete):** Fuses lightweight OpenCV visual boundary cues (HSV histogram + luminance diff at 1 fps) with `faster-whisper` ASR transcripts and intent-aware focus filtering into typed `CandidateWindow` JSON handoffs ([agents/schemas.py](agents/schemas.py), [agents/segmentation_agent.py](agents/segmentation_agent.py)).
-- **Agent 2 — Event & Action Recognition (Planned)**
-- **Agent 3 — Synthesis & Verification (Planned)**
+- **Agent 2 — Event & Action Recognition, Fine Pass (Complete):** Samples change-deduplicated dense keyframes (`336x336`) inside shortlisted windows with boundary padding and local transcript context, emitting `{event_title, start_sec, end_sec, actions, key_objects_or_code, step_type}` via `Qwen2.5-VL-7B` on CUDA or visual+ASR fine extraction on CPU ([agents/event_recognition_agent.py](agents/event_recognition_agent.py)).
+- **Agent 3 — Synthesis & Verification, Alignment & Formatting Pass (Complete):** Deduplicates overlapping padded events, enforces strict chronological ordering, prunes non-matching segments, verifies Agent 1 timestamp grounding, re-samples ambiguous boundaries, and formats user-adapted Markdown/JSON summaries ([agents/synthesis_agent.py](agents/synthesis_agent.py)).
 
 ## Features
 - **Video Library & Add Video Manager** ([utils/video_manager.py](utils/video_manager.py), [data/videos_registry.json](data/videos_registry.json)):
@@ -21,10 +21,12 @@ Workbench comparing a **Monolithic Video-Language Model (`Qwen/Qwen2.5-VL-7B-Ins
 ## Project Structure
 ```text
 .
-├── app.py                        # Streamlit workbench UI (Baseline + Agent 1)
+├── app.py                        # Streamlit workbench UI (Baseline + 3-Agent Pipeline)
 ├── agents/
 │   ├── schemas.py                # Typed JSON contracts for multi-agent handoffs
-│   └── segmentation_agent.py     # Agent 1: OpenCV boundaries + faster-whisper fusion
+│   ├── segmentation_agent.py     # Agent 1: OpenCV boundaries + faster-whisper fusion
+│   ├── event_recognition_agent.py# Agent 2: Adaptive dense keyframes + VLM/CPU fine pass
+│   └── synthesis_agent.py        # Agent 3: Deduplication, boundary check & formatting
 ├── models/
 │   └── qwen_baseline.py          # Qwen2.5-VL-7B monolithic baseline + offline mock mode
 ├── utils/
@@ -35,7 +37,9 @@ Workbench comparing a **Monolithic Video-Language Model (`Qwen/Qwen2.5-VL-7B-Ins
 ├── results/                      # Cached transcripts & evaluation JSONs (gitignored)
 ├── tests/
 │   ├── test_phase1.py            # Phase 1 baseline & registry unit tests
-│   └── test_agent1_segmentation.py # Agent 1 visual/ASR fusion & schema unit tests
+│   ├── test_agent1_segmentation.py # Agent 1 visual/ASR fusion & schema unit tests
+│   ├── test_agent2_recognition.py  # Agent 2 keyframe dedup & schema unit tests
+│   └── test_agent3_synthesis.py    # Agent 3 verification, alignment & e2e tests
 └── requirements.txt
 ```
 

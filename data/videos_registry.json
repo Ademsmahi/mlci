@@ -217,6 +217,17 @@
       "youtube_url": "",
       "ground_truth_events": [],
       "added_at": "2026-12-09T11:53:50Z"
+    },
+    {
+      "video_id": "aws_outage",
+      "title": "AWS outage",
+      "duration_tier": "Short",
+      "duration_sec": null,
+      "video_path": "data/videos/new_1.mp4",
+      "source_type": "local_upload",
+      "youtube_url": "",
+      "ground_truth_events": [],
+      "added_at": "2026-12-09T23:42:13Z"
     }
   ]
 }

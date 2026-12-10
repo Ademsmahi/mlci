@@ -57,6 +57,12 @@ VALID_STEP_TYPES: tuple[str, ...] = (
     "explanation",
 )
 
+DetailLevel = Literal["concise", "step_by_step"]
+OutputFormat = Literal["markdown", "json_chapters"]
+
+VALID_DETAIL_LEVELS: tuple[str, ...] = ("concise", "step_by_step")
+VALID_OUTPUT_FORMATS: tuple[str, ...] = ("markdown", "json_chapters")
+
 
 @dataclass(frozen=True)
 class TranscriptChunk:
@@ -201,4 +207,87 @@ class FinePassResult:
         data["peak_vram_gb"] = round(float(self.peak_vram_gb), 2)
         data["total_window_duration_sec"] = round(float(self.total_window_duration_sec), 2)
         data["events"] = [e.to_dict() for e in self.events]
+        return data
+
+
+@dataclass(frozen=True)
+class VerifiedEvent:
+    """
+    Agent 3 verified & deduplicated event record.
+
+    Includes both rich step metadata and standardized `{start_sec, end_sec, summary}`
+    fields for direct comparison against the Phase 1 monolithic baseline.
+    """
+
+    event_id: str
+    title: str
+    start_sec: float
+    end_sec: float
+    summary: str
+    actions: list[str] = field(default_factory=list)
+    key_objects_or_code: list[str] = field(default_factory=list)
+    step_type: str = "demonstration"
+    source_window_ids: list[str] = field(default_factory=list)
+    confidence: float = 0.0
+    grounded: bool = True
+    boundary_refined: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        start = round(max(0.0, float(self.start_sec)), 2)
+        end = round(max(start, float(self.end_sec)), 2)
+        step = self.step_type if self.step_type in VALID_STEP_TYPES else "demonstration"
+        return {
+            "event_id": str(self.event_id),
+            "title": str(self.title).strip(),
+            "start_sec": start,
+            "end_sec": end,
+            "summary": str(self.summary).strip(),
+            "actions": [str(a).strip() for a in self.actions if str(a).strip()],
+            "key_objects_or_code": [str(o).strip() for o in self.key_objects_or_code if str(o).strip()],
+            "step_type": step,
+            "source_window_ids": [str(w) for w in self.source_window_ids if str(w)],
+            "confidence": round(min(1.0, max(0.0, float(self.confidence))), 3),
+            "grounded": bool(self.grounded),
+            "boundary_refined": bool(self.boundary_refined),
+        }
+
+    def to_standard_event(self) -> dict[str, Any]:
+        start = round(max(0.0, float(self.start_sec)), 2)
+        end = round(max(start, float(self.end_sec)), 2)
+        return {
+            "start_sec": start,
+            "end_sec": end,
+            "summary": str(self.summary).strip(),
+        }
+
+
+@dataclass
+class SynthesisResult:
+    """Complete structured output from Agent 3 (Synthesis & Verification)."""
+
+    video_id: str
+    user_query: str
+    focus: str
+    detail_level: str
+    output_format: str
+    inference_mode: str
+    inference_time_sec: float
+    total_pipeline_time_sec: float = 0.0
+    peak_vram_gb: float = 0.0
+    total_frames_inspected: int = 0
+    boundary_frames_inspected: int = 0
+    model_or_system: str = "3-Agent-Pipeline"
+    grounding_report: dict[str, Any] = field(default_factory=dict)
+    markdown_summary: str = ""
+    verified_events: list[VerifiedEvent] = field(default_factory=list)
+    events: list[dict[str, Any]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["inference_time_sec"] = round(float(self.inference_time_sec), 3)
+        data["total_pipeline_time_sec"] = round(float(self.total_pipeline_time_sec), 3)
+        data["peak_vram_gb"] = round(float(self.peak_vram_gb), 2)
+        data["verified_events"] = [e.to_dict() for e in self.verified_events]
+        data["events"] = [e.to_standard_event() for e in self.verified_events]
         return data

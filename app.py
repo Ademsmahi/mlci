@@ -9,8 +9,9 @@ from typing import Any
 import streamlit as st
 
 from agents.event_recognition_agent import recognize_fine_events
-from agents.schemas import VALID_FOCUSES
+from agents.schemas import VALID_DETAIL_LEVELS, VALID_FOCUSES, VALID_OUTPUT_FORMATS
 from agents.segmentation_agent import segment_video_coarse
+from agents.synthesis_agent import run_3agent_pipeline, synthesize_and_verify
 from models.qwen_baseline import (
     DEFAULT_RESULTS_DIR,
     evaluate_monolithic_video,
@@ -45,6 +46,8 @@ def _init_session_state() -> None:
         st.session_state.agent1_by_video = {}
     if "agent2_by_video" not in st.session_state:
         st.session_state.agent2_by_video = {}
+    if "agent3_by_video" not in st.session_state:
+        st.session_state.agent3_by_video = {}
     if "yt_preview" not in st.session_state:
         st.session_state.yt_preview = None
 
@@ -382,6 +385,26 @@ def _render_sidebar(videos: list[dict[str, Any]], device_info: dict[str, Any]) -
         )
         st.session_state.cfg_agent2_max_pixels = fine_pixel_choices[fine_pixel_label]
 
+        st.divider()
+        st.subheader("✅ Agent 3: Synthesis & Verification")
+        st.selectbox(
+            "Detail Level",
+            VALID_DETAIL_LEVELS,
+            index=0,
+            key="cfg_agent3_detail",
+        )
+        st.selectbox(
+            "Output Format",
+            VALID_OUTPUT_FORMATS,
+            index=0,
+            key="cfg_agent3_format",
+        )
+        st.checkbox(
+            "Re-sample Ambiguous Boundaries",
+            value=True,
+            key="cfg_agent3_refine",
+        )
+
     return selected_video
 
 
@@ -492,6 +515,46 @@ def _render_agent2_events(
                     st.rerun()
 
 
+def _render_agent3_events(
+    events: list[dict[str, Any]],
+    video_id: str,
+) -> None:
+    if not events:
+        st.info("No verified events available yet.")
+        return
+    for idx, ev in enumerate(events):
+        start_sec = float(ev.get("start_sec", 0.0))
+        end_sec = float(ev.get("end_sec", start_sec))
+        actions = ev.get("actions") or []
+        objects = ev.get("key_objects_or_code") or []
+        badges = [f"`{ev.get('step_type', 'demonstration')}`"]
+        if ev.get("grounded"):
+            badges.append("✅ Grounded")
+        if ev.get("boundary_refined"):
+            badges.append("🎯 Boundary Refined")
+        with st.container(border=True):
+            c_txt, c_btn = st.columns([4, 1])
+            with c_txt:
+                st.markdown(
+                    f"**`{ev.get('event_id', idx)}`** · "
+                    f"**`{format_timestamp(start_sec)} – {format_timestamp(end_sec)}`** · "
+                    + " · ".join(badges)
+                )
+                st.markdown(f"**{ev.get('title', '')}**")
+                if objects:
+                    st.caption("Tools / Code: " + " · ".join(f"`{o}`" for o in objects))
+                for act in actions:
+                    st.markdown(f"- {act}")
+            with c_btn:
+                if st.button(
+                    f"▶ {format_timestamp(start_sec)}",
+                    key=f"seek_a3_{video_id}_{idx}",
+                    use_container_width=True,
+                ):
+                    st.session_state.seek_time = int(start_sec)
+                    st.rerun()
+
+
 def main() -> None:
     _init_session_state()
     device_info = get_runtime_device_info()
@@ -499,8 +562,8 @@ def main() -> None:
 
     st.title("🎬 Agentic Video Summarization Workbench")
     st.caption(
-        "Comparing Monolithic `Qwen2.5-VL-7B-Instruct` against the 3-Agent Pipeline "
-        "(Agent 1: Coarse Segmentation & Agent 2: Fine Event/Action Recognition active)."
+        "Comparing Monolithic `Qwen2.5-VL-7B-Instruct` against the complete 3-Agent Pipeline "
+        "(Agent 1: Coarse Segmentation → Agent 2: Fine Recognition → Agent 3: Synthesis & Verification)."
     )
 
     _render_add_video_drawer()
@@ -519,6 +582,9 @@ def main() -> None:
     )
     cached_agent2 = _load_cached_json(
         st.session_state.agent2_by_video, video_id, f"agent2_events_{video_id}.json"
+    )
+    cached_agent3 = _load_cached_json(
+        st.session_state.agent3_by_video, video_id, f"agent3_summary_{video_id}.json"
     )
 
     col_left, col_right = st.columns([1.1, 1.0], gap="large")
@@ -642,6 +708,87 @@ def main() -> None:
                     except Exception as exc:
                         st.error(f"Agent 2 failed: {exc}")
 
+        btn_a3, btn_pipe = st.columns(2)
+        with btn_a3:
+            if st.button(
+                "✅ Run Agent 3: Verify & Format",
+                use_container_width=True,
+            ):
+                with st.spinner("Running Agent 3 (deduplication, boundary alignment & verification)..."):
+                    try:
+                        a2_input = cached_agent2
+                        a1_input = cached_agent1
+                        if a2_input is None:
+                            out = run_3agent_pipeline(
+                                video_path=raw_path,
+                                user_query=user_query,
+                                focus=str(st.session_state.get("cfg_agent1_focus", "practical_demos")),
+                                detail_level=str(st.session_state.get("cfg_agent3_detail", "step_by_step")),
+                                output_format=str(st.session_state.get("cfg_agent3_format", "markdown")),
+                                video_id=video_id,
+                                duration_sec=selected.get("duration_sec"),
+                                sample_fps=float(st.session_state.get("cfg_agent1_fps", 1.0)),
+                                min_confidence=float(st.session_state.get("cfg_agent1_min_conf", 0.30)),
+                                fine_fps=float(st.session_state.get("cfg_agent2_fps", 2.0)),
+                                max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 16)),
+                                max_pixels=int(st.session_state.get("cfg_agent2_max_pixels", 336 * 336)),
+                                pad_sec=float(st.session_state.get("cfg_agent2_pad", 4.0)),
+                                force_cpu_mode=bool(st.session_state.get("cfg_force_mock", False)),
+                                ground_truth_events=selected.get("ground_truth_events"),
+                            )
+                            st.session_state.agent1_by_video[video_id] = out["agent1"]
+                            st.session_state.agent2_by_video[video_id] = out["agent2"]
+                            st.session_state.agent3_by_video[video_id] = out["agent3"]
+                            cached_agent1, cached_agent2, cached_agent3 = out["agent1"], out["agent2"], out["agent3"]
+                        else:
+                            a3_result = synthesize_and_verify(
+                                agent2_result=a2_input,
+                                agent1_result=a1_input,
+                                video_path=raw_path,
+                                video_id=video_id,
+                                detail_level=str(st.session_state.get("cfg_agent3_detail", "step_by_step")),
+                                output_format=str(st.session_state.get("cfg_agent3_format", "markdown")),
+                                refine_boundaries=bool(st.session_state.get("cfg_agent3_refine", True)),
+                                force_cpu_mode=bool(st.session_state.get("cfg_force_mock", False)),
+                            )
+                            st.session_state.agent3_by_video[video_id] = a3_result
+                            cached_agent3 = a3_result
+                        st.success("Agent 3 verification & formatting complete!")
+                    except Exception as exc:
+                        st.error(f"Agent 3 failed: {exc}")
+
+        with btn_pipe:
+            if st.button(
+                "⚡ Run Full 3-Agent Pipeline",
+                use_container_width=True,
+            ):
+                with st.spinner("Running full 3-Agent Pipeline (Agent 1 → Agent 2 → Agent 3)..."):
+                    try:
+                        out = run_3agent_pipeline(
+                            video_path=raw_path,
+                            user_query=user_query,
+                            focus=str(st.session_state.get("cfg_agent1_focus", "practical_demos")),
+                            detail_level=str(st.session_state.get("cfg_agent3_detail", "step_by_step")),
+                            output_format=str(st.session_state.get("cfg_agent3_format", "markdown")),
+                            video_id=video_id,
+                            duration_sec=selected.get("duration_sec"),
+                            sample_fps=float(st.session_state.get("cfg_agent1_fps", 1.0)),
+                            min_confidence=float(st.session_state.get("cfg_agent1_min_conf", 0.30)),
+                            fine_fps=float(st.session_state.get("cfg_agent2_fps", 2.0)),
+                            max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 16)),
+                            max_pixels=int(st.session_state.get("cfg_agent2_max_pixels", 336 * 336)),
+                            pad_sec=float(st.session_state.get("cfg_agent2_pad", 4.0)),
+                            force_cpu_mode=bool(st.session_state.get("cfg_force_mock", False)),
+                            ground_truth_events=selected.get("ground_truth_events"),
+                        )
+                        st.session_state.agent1_by_video[video_id] = out["agent1"]
+                        st.session_state.agent2_by_video[video_id] = out["agent2"]
+                        st.session_state.agent3_by_video[video_id] = out["agent3"]
+                        cached_agent1, cached_agent2, cached_agent3 = out["agent1"], out["agent2"], out["agent3"]
+                        st.success("Full 3-Agent pipeline complete!")
+                    except Exception as exc:
+                        st.error(f"3-Agent pipeline failed: {exc}")
+
     with col_right:
         st.subheader("📋 Event Predictions & Evaluation")
         if cached_result:
@@ -650,11 +797,12 @@ def main() -> None:
             m2.metric("Peak VRAM", f"{cached_result.get('peak_vram_gb', 0)} GB")
             m3.metric("Predicted Events", len(cached_result.get("events", [])))
 
-        tab_pred, tab_a1, tab_a2, tab_gt, tab_json = st.tabs(
+        tab_pred, tab_a1, tab_a2, tab_a3, tab_gt, tab_json = st.tabs(
             [
                 "Predicted Events",
                 "Agent 1: Coarse Windows",
                 "Agent 2: Fine Events",
+                "Agent 3: Verified Summary",
                 "Ground Truth",
                 "Standardized JSON",
             ]
@@ -720,6 +868,52 @@ def main() -> None:
                 )
             else:
                 st.info("Click **Run Agent 2: Fine Pass** to extract detailed steps and actions.")
+
+        with tab_a3:
+            if cached_agent3:
+                rep = cached_agent3.get("grounding_report", {})
+                a3_m1, a3_m2, a3_m3, a3_m4 = st.columns(4)
+                a3_m1.metric("Verified Steps", rep.get("verified_events_count", 0))
+                a3_m2.metric(
+                    "Merged / Filtered",
+                    f"{rep.get('duplicates_merged', 0)} / {rep.get('non_matching_filtered', 0)}",
+                )
+                a3_m3.metric(
+                    "Pipeline Time",
+                    f"{cached_agent3.get('total_pipeline_time_sec', 0)} s",
+                )
+                a3_m4.metric(
+                    "Total Frames",
+                    cached_agent3.get("total_frames_inspected", 0),
+                )
+                st.caption(
+                    f"Mode: `{cached_agent3.get('inference_mode', 'N/A')}` | "
+                    f"Chronological: `{rep.get('chronological_order_valid', False)}` | "
+                    f"Grounded: `{rep.get('all_timestamps_grounded', False)}` | "
+                    f"Boundaries refined: `{rep.get('boundaries_refined', 0)}`"
+                )
+                for warn_msg in cached_agent3.get("warnings", []):
+                    st.warning(warn_msg)
+
+                if cached_agent3.get("output_format") == "json_chapters":
+                    st.code(
+                        json.dumps(cached_agent3.get("events", []), indent=2, ensure_ascii=False),
+                        language="json",
+                    )
+                else:
+                    with st.expander("📝 Formatted Markdown Summary", expanded=False):
+                        st.markdown(cached_agent3.get("markdown_summary", ""))
+
+                _render_agent3_events(cached_agent3.get("verified_events", []), video_id)
+                a3_json = json.dumps(cached_agent3, indent=2, ensure_ascii=False)
+                st.download_button(
+                    label="⬇️ Download Agent 3 Summary JSON",
+                    data=a3_json,
+                    file_name=f"agent3_summary_{video_id}.json",
+                    mime="application/json",
+                )
+            else:
+                st.info("Click **Run Agent 3: Verify & Format** or **Run Full 3-Agent Pipeline**.")
 
         with tab_gt:
             gt_events = selected.get("ground_truth_events", [])
