@@ -213,14 +213,27 @@ def _load_qwen_model() -> tuple[Any, Any]:
     if _MODEL_CACHE["model"] is not None and _MODEL_CACHE["processor"] is not None:
         return _MODEL_CACHE["model"], _MODEL_CACHE["processor"]
 
+    import os
     import torch
     from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
 
     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    load_kwargs: dict[str, Any] = {
+        "torch_dtype": dtype,
+        "device_map": "auto",
+    }
+    if os.environ.get("QWEN_LOAD_IN_4BIT", "0") == "1":
+        from transformers import BitsAndBytesConfig
+
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=dtype,
+            bnb_4bit_quant_type="nf4",
+        )
+
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         MODEL_ID,
-        torch_dtype=dtype,
-        device_map="auto",
+        **load_kwargs,
     )
     processor = AutoProcessor.from_pretrained(MODEL_ID)
     _MODEL_CACHE["model"] = model
@@ -276,6 +289,26 @@ def evaluate_monolithic_video(
         '{"events": [{"start_sec": 0.0, "end_sec": 120.0, "summary": "..."}]}'
     )
 
+    # qwen-vl-utils defaults min_pixels to 128*28*28 (~100k px) per frame, which exceeds
+    # small max_pixels such as 224*224 and triggers "max_pixels must be >= min_pixels".
+    patch_unit = 28 * 28
+    frame_max_pixels = max(int(max_pixels), 4 * patch_unit)
+    frame_min_pixels = min(4 * patch_unit, frame_max_pixels)
+
+    # nframes must be an even number within [2, total_frames] or qwen-vl-utils raises ValueError.
+    n_frames = int(max_frames)
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(str(video_file))
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cap.release()
+        if total_frames > 0:
+            n_frames = min(n_frames, total_frames)
+    except Exception:
+        pass
+    n_frames = max(2, n_frames - (n_frames % 2))
+
     messages = [
         {
             "role": "user",
@@ -283,8 +316,9 @@ def evaluate_monolithic_video(
                 {
                     "type": "video",
                     "video": str(video_file.resolve()),
-                    "max_pixels": int(max_pixels),
-                    "nframes": int(max_frames),
+                    "min_pixels": frame_min_pixels,
+                    "max_pixels": frame_max_pixels,
+                    "nframes": n_frames,
                 },
                 {"type": "text", "text": prompt_text},
             ],
@@ -295,19 +329,17 @@ def evaluate_monolithic_video(
         messages, tokenize=False, add_generation_prompt=True
     )
 
-    # Support cap_pixels_per_frame=True and unwrap list fps for strict transformers validation
-    vision_out = process_vision_info(
-        messages,
-        return_video_kwargs=True,
-        cap_pixels_per_frame=True,
-    )
+    # `process_vision_info` has no `cap_pixels_per_frame` argument; pixel caps are applied via `messages`.
+    vision_out = process_vision_info(messages, return_video_kwargs=True)
     if len(vision_out) == 3:
         image_inputs, video_inputs, video_kwargs = vision_out
     else:
         image_inputs, video_inputs = vision_out
         video_kwargs = {}
+    video_kwargs = dict(video_kwargs or {})
 
-    if isinstance(video_kwargs.get("fps"), list):
+    # Newer qwen-vl-utils returns fps as a list (one per video); the processor expects a scalar.
+    if isinstance(video_kwargs.get("fps"), (list, tuple)):
         video_kwargs["fps"] = video_kwargs["fps"][0]
 
     inputs = processor(
