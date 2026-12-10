@@ -268,6 +268,50 @@ def delete_video(
     return True
 
 
+def update_video(
+    video_id: str,
+    title: str | None = None,
+    duration_tier: str | None = None,
+    duration_sec: float | None = None,
+    video_path: str | Path | None = None,
+    youtube_url: str | None = None,
+    ground_truth_events: Any = None,
+    registry_path: str | Path = DEFAULT_REGISTRY_PATH,
+) -> dict[str, Any]:
+    """Update an existing video entry in the registry and persist it."""
+    videos = load_registry(registry_path)
+    target = next((v for v in videos if v.get("video_id") == video_id), None)
+    if target is None:
+        raise KeyError(f"Video '{video_id}' not found in registry.")
+
+    if title is not None:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Video title cannot be empty.")
+        target["title"] = clean_title
+
+    if duration_tier is not None:
+        if duration_tier not in VALID_TIERS:
+            raise ValueError(f"duration_tier must be one of {VALID_TIERS}, got {duration_tier!r}")
+        target["duration_tier"] = duration_tier
+
+    if duration_sec is not None:
+        target["duration_sec"] = float(duration_sec) if duration_sec > 0 else None
+
+    if video_path is not None:
+        vp_str = str(video_path).strip()
+        target["video_path"] = str(Path(vp_str).as_posix()) if vp_str else ""
+
+    if youtube_url is not None:
+        target["youtube_url"] = youtube_url.strip()
+
+    if ground_truth_events is not None:
+        target["ground_truth_events"] = normalize_events(ground_truth_events)
+
+    save_registry(videos, registry_path)
+    return target
+
+
 def mux_video_and_audio(
     video_path: str | Path,
     audio_path: str | Path,

@@ -223,6 +223,52 @@ def _decode_audio_with_pyav(
     return audio, None
 
 
+def _preload_cuda12_libs() -> None:
+    """
+    Best-effort: expose pip-installed CUDA 12 libs (nvidia-cublas-cu12 / nvidia-cudnn-cu12)
+    to CTranslate2, which dlopen()s `libcublas.so.12` / `libcudnn*.so.9` by bare name.
+    """
+    import ctypes
+    import glob
+    import site
+    import sys
+
+    roots = list(dict.fromkeys([*site.getsitepackages(), site.getusersitepackages(), *sys.path]))
+    patterns = (
+        "nvidia/cuda_runtime/lib/libcudart.so.12*",
+        "nvidia/cublas/lib/libcublasLt.so.12*",
+        "nvidia/cublas/lib/libcublas.so.12*",
+        "nvidia/cudnn/lib/libcudnn.so.9*",
+    )
+    for pattern in patterns:
+        for root in roots:
+            hits = sorted(glob.glob(f"{root}/{pattern}"))
+            if hits:
+                try:
+                    ctypes.CDLL(hits[0], mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+                break
+
+
+def _faster_whisper_transcribe(
+    audio_input: Any,
+    device: str,
+    compute_type: str,
+) -> list[TranscriptChunk]:
+    """Load faster-whisper tiny and fully consume its lazy segment generator."""
+    from faster_whisper import WhisperModel
+
+    model = WhisperModel("tiny", device=device, compute_type=compute_type)
+    segments, _ = model.transcribe(audio_input, beam_size=1)
+    # `segments` is a lazy generator: CUDA/cuBLAS errors surface while iterating.
+    return [
+        TranscriptChunk(start_sec=float(s.start), end_sec=float(s.end), text=s.text)
+        for s in segments
+        if s.text and s.text.strip()
+    ]
+
+
 def _transcribe_with_asr(
     video_path: Path,
     warnings: list[str] | None = None,
@@ -236,8 +282,6 @@ def _transcribe_with_asr(
 
     if has_faster_whisper:
         try:
-            from faster_whisper import WhisperModel
-
             audio_input: Any = str(video_path)
             decoded_audio, audio_warning = _decode_audio_with_pyav(video_path)
             if audio_warning is not None:
@@ -252,23 +296,32 @@ def _transcribe_with_asr(
                 import torch
 
                 use_cuda = bool(torch.cuda.is_available())
-            device = "cuda" if use_cuda else "cpu"
-            compute_type = "float16" if use_cuda else "int8"
-            model = WhisperModel("tiny", device=device, compute_type=compute_type)
-            segments, _ = model.transcribe(audio_input, beam_size=1)
-            chunks = [
-                TranscriptChunk(start_sec=float(s.start), end_sec=float(s.end), text=s.text)
-                for s in segments
-                if s.text and s.text.strip()
-            ]
-            return _normalize_transcript(chunks), "faster_whisper:tiny"
+
+            chunks: list[TranscriptChunk] = []
+            source = "faster_whisper:tiny"
+            if use_cuda:
+                try:
+                    _preload_cuda12_libs()
+                    chunks = _faster_whisper_transcribe(audio_input, "cuda", "float16")
+                    source = "faster_whisper:tiny@cuda"
+                except Exception as exc:
+                    if warnings is not None:
+                        warnings.append(
+                            f"faster-whisper CUDA unavailable ({type(exc).__name__}: {exc}); "
+                            "retrying ASR on CPU (int8)."
+                        )
+                    use_cuda = False
+            if not use_cuda:
+                chunks = _faster_whisper_transcribe(audio_input, "cpu", "int8")
+                source = "faster_whisper:tiny@cpu"
+            return _normalize_transcript(chunks), source
         except Exception as exc:
             if warnings is not None:
                 warnings.append(f"faster-whisper failed ({type(exc).__name__}: {exc})")
 
     if has_whisper:
         try:
-            import whisper
+            whisper = importlib.import_module("whisper")
 
             model = whisper.load_model("tiny")
             out = model.transcribe(str(video_path))
