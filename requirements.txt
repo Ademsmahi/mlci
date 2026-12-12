@@ -2,6 +2,7 @@ streamlit>=1.36.0
 torch>=2.2.0
 transformers>=4.49.0
 accelerate>=0.30.0
+bitsandbytes>=0.45.0; platform_system != "Windows"
 qwen-vl-utils>=0.0.10
 yt-dlp>=2024.8.0
 Pillow>=10.0.0

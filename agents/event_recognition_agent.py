@@ -8,6 +8,7 @@ records: {event_title, start_sec, end_sec, actions, key_objects_or_code, step_ty
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -29,12 +30,14 @@ from agents.segmentation_agent import (
     DEFAULT_RESULTS_DIR,
     load_or_generate_transcript,
 )
-from models.qwen_baseline import (
-    _load_qwen_model,
-    _parse_model_json_output,
+from models.model_manager import (
+    get_model_manager,
     is_cuda_available,
+    parse_json_salvage,
 )
 from utils.video_manager import format_timestamp
+
+PROMPT_VERSION = 2
 
 _STEP_TYPE_PATTERNS: dict[str, tuple[str, ...]] = {
     "command_execution": (
@@ -121,9 +124,9 @@ def sample_window_keyframes(
     window_end: float,
     video_duration: float = 0.0,
     pad_sec: float = 4.0,
-    fine_fps: float = 2.0,
-    max_frames_per_window: int = 16,
-    max_pixels: int = 336 * 336,
+    fine_fps: float = 1.5,
+    max_frames_per_window: int = 8,
+    max_pixels: int = 256 * 256,
     diff_threshold: float = 0.025,
     max_gap_sec: float = 8.0,
 ) -> tuple[list[tuple[float, Image.Image]], int, list[float], float, float]:
@@ -152,7 +155,7 @@ def sample_window_keyframes(
     if not cap.isOpened():
         return [], 0, [], round(eff_start, 2), round(eff_end, 2)
 
-    kept_entries: list[tuple[float, Image.Image]] = []
+    kept_raw: list[tuple[float, np.ndarray]] = []
     change_peaks: list[float] = []
     raw_scanned = 0
 
@@ -193,7 +196,7 @@ def sample_window_keyframes(
                 last_frame_pair = (ts, frame)
 
                 if prev_kept_gray is None:
-                    kept_entries.append((ts, _resize_to_pixel_budget(frame, max_pixels)))
+                    kept_raw.append((ts, frame))
                     prev_kept_gray = small_gray
                     last_kept_ts = ts
                 else:
@@ -202,29 +205,29 @@ def sample_window_keyframes(
                         if not change_peaks or (ts - change_peaks[-1]) >= 3.0:
                             change_peaks.append(ts)
                     if mad >= diff_threshold or (ts - last_kept_ts) >= max_gap_sec:
-                        kept_entries.append((ts, _resize_to_pixel_budget(frame, max_pixels)))
+                        kept_raw.append((ts, frame))
                         prev_kept_gray = small_gray
                         last_kept_ts = ts
             frame_idx += 1
 
-        if last_frame_pair is not None and kept_entries:
+        if last_frame_pair is not None and kept_raw:
             last_ts, last_bgr = last_frame_pair
-            if last_ts - kept_entries[-1][0] >= 1.0:
-                kept_entries.append((last_ts, _resize_to_pixel_budget(last_bgr, max_pixels)))
+            if last_ts - kept_raw[-1][0] >= 1.0:
+                kept_raw.append((last_ts, last_bgr))
     finally:
         cap.release()
 
-    if len(kept_entries) > max_frames_per_window >= 2:
-        indices = np.linspace(0, len(kept_entries) - 1, num=max_frames_per_window, dtype=int)
+    if len(kept_raw) > max_frames_per_window >= 2:
+        indices = np.linspace(0, len(kept_raw) - 1, num=max_frames_per_window, dtype=int)
         seen: set[int] = set()
-        capped: list[tuple[float, Image.Image]] = []
-        for idx in indices:
-            i = int(idx)
-            if i not in seen:
-                seen.add(i)
-                capped.append(kept_entries[i])
-        kept_entries = capped
+        kept_raw = [
+            kept_raw[int(idx)]
+            for idx in indices
+            if int(idx) not in seen and not seen.add(int(idx))
+        ]
 
+    # Resize only the final kept keyframes to avoid wasting PIL work on dropped frames
+    kept_entries = [(ts, _resize_to_pixel_budget(bgr, max_pixels)) for ts, bgr in kept_raw]
     return kept_entries, raw_scanned, change_peaks, round(eff_start, 2), round(eff_end, 2)
 
 
@@ -405,72 +408,75 @@ def _run_vlm_on_window(
     user_query: str,
     focus: str,
     event_counter_start: int,
+    max_pixels: int = 256 * 256,
 ) -> tuple[list[FineEvent], float]:
-    """Run Qwen2.5-VL-7B over timestamped keyframes + local transcript for a single window."""
-    import torch
-
-    model, processor = _load_qwen_model()
+    """Run Qwen2.5-VL-7B via ModelManager (4-bit NF4 + SDPA + OOM retry) for one window."""
+    mgr = get_model_manager()
     win_id = str(window.get("window_id", "win"))
     brief_tag = str(window.get("brief_tag", "practical_demo"))
     win_conf = float(window.get("confidence", 0.7))
 
-    content: list[dict[str, Any]] = []
-    pil_images: list[Image.Image] = []
-    for idx, (ts, pil_img) in enumerate(keyframes):
-        content.append({"type": "text", "text": f"Frame {idx + 1} (t={ts:.1f}s):"})
-        content.append({"type": "image", "image": pil_img})
-        pil_images.append(pil_img)
+    labels = [f"Frame {idx + 1} (t={ts:.1f}s):" for idx, (ts, _) in enumerate(keyframes)]
+    pil_images = [pil_img for _, pil_img in keyframes]
 
     transcript_block = _format_transcript_lines(local_chunks)
     valid_steps_str = "|".join(VALID_STEP_TYPES)
     prompt = (
         "You are Agent 2 (Event & Action Recognition — Fine Pass) analyzing one shortlisted window "
         f"({eff_start:.1f}s to {eff_end:.1f}s, coarse tag: {brief_tag}).\n"
-        f"User Query: {user_query}\n"
         f"Requested Focus: {focus}\n\n"
         f"Local Transcript:\n{transcript_block}\n\n"
-        "Identify concrete practical sub-steps in chronological order using the EXACT global video "
-        f"timestamps shown above (between {eff_start:.1f} and {eff_end:.1f}).\n"
+        "List the 1 to 4 most meaningful concrete practical steps in chronological order using the EXACT "
+        f"global video timestamps shown above (between {eff_start:.1f} and {eff_end:.1f}). Group related "
+        "sentences into one step and use only what is said or clearly visible.\n"
         "Return ONLY valid JSON with this exact schema:\n"
         '{"events": [{"event_title": "...", "start_sec": 0.0, "end_sec": 0.0, '
         '"actions": ["..."], "key_objects_or_code": ["..."], '
         f'"step_type": "{valid_steps_str}"' + "}]}"
     )
-    content.append({"type": "text", "text": prompt})
 
-    messages = [{"role": "user", "content": content}]
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    inputs = processor(
-        text=[text],
-        images=pil_images if pil_images else None,
-        padding=True,
-        return_tensors="pt",
-    ).to(model.device)
-
-    torch.cuda.reset_peak_memory_stats()
-    with torch.inference_mode():
-        generated_ids = model.generate(**inputs, max_new_tokens=1024, do_sample=False)
-    peak_vram_gb = float(torch.cuda.max_memory_allocated() / (1024**3))
-
-    trimmed = [out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)]
-    raw_text = processor.batch_decode(
-        trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
-    )[0]
-    parsed = _parse_model_json_output(raw_text)
+    mgr.reset_peak()
+    parsed_list: list[dict[str, Any]] = []
+    for attempt in range(2):
+        raw_text = mgr.generate(
+            prompt=prompt,
+            images=pil_images,
+            labels=labels,
+            max_new_tokens=600 + 300 * attempt,
+            max_pixels=max_pixels,
+        )
+        parsed = parse_json_salvage(raw_text)
+        if isinstance(parsed, dict):
+            candidates = parsed.get("events", [])
+        elif isinstance(parsed, list):
+            candidates = parsed
+        else:
+            candidates = []
+        parsed_list = [c for c in candidates if isinstance(c, dict)]
+        if parsed_list:
+            break
+        prompt += (
+            f"\nYour previous reply was not usable. Return valid JSON with timestamps "
+            f"between {eff_start:.1f} and {eff_end:.1f}."
+        )
+    peak_vram_gb = mgr.peak_gb()
 
     fine_events: list[FineEvent] = []
-    for item in parsed:
-        if not isinstance(item, dict):
+    for item in parsed_list:
+        title = str(item.get("event_title") or item.get("title") or item.get("summary") or "").strip()
+        if not title or title == "...":
             continue
-        title = str(item.get("event_title") or item.get("summary") or "").strip()
-        if not title:
-            continue
-        s = max(eff_start, min(eff_end, float(item.get("start_sec", eff_start))))
-        e = max(s, min(eff_end, float(item.get("end_sec", eff_end))))
+        try:
+            s_raw = float(str(item.get("start_sec", item.get("start", eff_start))).rstrip("s"))
+            e_raw = float(str(item.get("end_sec", item.get("end", eff_end))).rstrip("s"))
+        except (TypeError, ValueError):
+            s_raw, e_raw = eff_start, eff_end
+        s = max(eff_start, min(eff_end, s_raw))
+        e = max(s, min(eff_end, e_raw))
         actions = item.get("actions") or []
         if not isinstance(actions, list):
             actions = [str(actions)]
-        objs = item.get("key_objects_or_code") or []
+        objs = item.get("key_objects_or_code") or item.get("on_screen") or []
         if not isinstance(objs, list):
             objs = [str(objs)]
         step_type = str(item.get("step_type") or "demonstration").strip()
@@ -498,15 +504,16 @@ def recognize_fine_events(
     agent1_result: dict[str, Any] | None = None,
     video_path: str | Path = "",
     video_id: str | None = None,
-    fine_fps: float = 2.0,
-    max_frames_per_window: int = 16,
-    max_pixels: int = 336 * 336,
+    fine_fps: float = 1.5,
+    max_frames_per_window: int = 8,
+    max_pixels: int = 256 * 256,
     pad_sec: float = 4.0,
     force_cpu_mode: bool = False,
     transcript_chunks: Sequence[Any] | None = None,
     ground_truth_events: Sequence[dict[str, Any]] | None = None,
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
     save_output: bool = True,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
     """
     Execute Agent 2 (Event & Action Recognition — Fine Pass).
@@ -514,13 +521,13 @@ def recognize_fine_events(
     1. Loads Agent 1's shortlisted candidate windows (either passed directly or
        from results/agent1_segments_<video_id>.json).
     2. Loads the full local transcript (cached ASR, supplied, or offline stub).
-    3. For each shortlisted window only, pads boundaries slightly and samples
-       change-deduplicated dense frames at higher resolution.
-    4. Runs Qwen2.5-VL-7B on timestamped keyframes (when CUDA is available and
-       `force_cpu_mode=False`) or deterministic visual+ASR fine extraction on CPU.
+    3. Preloads Qwen2.5-VL-7B once (4-bit NF4 + SDPA) before inference timing when
+       CUDA is active so load time is separated from per-window inference latency.
+    4. For each shortlisted window only, pads boundaries slightly, samples
+       change-deduplicated keyframes (default 8 frames @ 256x256), and caches
+       per-window results in results/cache/<video_id>/.
     5. Persists typed FinePassResult JSON to results/agent2_events_<video_id>.json.
     """
-    t0 = time.perf_counter()
     out_dir = Path(results_dir)
     vp_str = str(video_path) if video_path else ""
     resolved_id = (
@@ -564,17 +571,82 @@ def recognize_fine_events(
         and is_cuda_available()
         and bool(vp_str and Path(vp_str).exists())
     )
+    mgr = get_model_manager()
+    if use_vlm:
+        # Load the VLM before timing fine-pass inference
+        mgr.load_vlm()
 
+    t0 = time.perf_counter()
     all_events: list[FineEvent] = []
     raw_frames_total = 0
     frames_inspected_total = 0
     total_win_dur = 0.0
     peak_vram_gb = 0.0
+    cache_dir = out_dir / "cache" / resolved_id
 
     for win in shortlisted:
+        win_id = str(win.get("window_id", "win"))
         w_start = float(win.get("start_sec", 0.0))
         w_end = float(win.get("end_sec", w_start))
         total_win_dur += max(0.0, w_end - w_start)
+
+        eff_start = max(0.0, w_start - max(0.0, pad_sec))
+        eff_end = w_end + max(0.0, pad_sec)
+        if video_duration > 0:
+            eff_end = min(video_duration, eff_end)
+        local_chunks = _extract_local_chunks(chunks, eff_start, eff_end)
+        if not local_chunks and win.get("transcript_excerpt"):
+            local_chunks = [
+                TranscriptChunk(
+                    start_sec=w_start,
+                    end_sec=w_end,
+                    text=str(win["transcript_excerpt"]),
+                )
+            ]
+
+        sig = mgr.signature() if use_vlm else ["cpu"]
+        cache_key_raw = json.dumps(
+            [
+                PROMPT_VERSION,
+                sig,
+                round(fine_fps, 2),
+                int(max_frames_per_window),
+                int(max_pixels),
+                round(w_start, 2),
+                round(w_end, 2),
+                focus,
+                [c.text for c in local_chunks],
+            ],
+            sort_keys=True,
+        ).encode()
+        win_cache_file = cache_dir / f"agent2_{win_id}_{hashlib.sha1(cache_key_raw).hexdigest()[:10]}.json"
+
+        if use_cache and win_cache_file.exists():
+            try:
+                cached = json.loads(win_cache_file.read_text(encoding="utf-8"))
+                cached_events = [
+                    FineEvent(
+                        event_id=f"ev_{len(all_events) + i + 1:02d}",
+                        source_window_id=win_id,
+                        event_title=ev["event_title"],
+                        start_sec=ev["start_sec"],
+                        end_sec=ev["end_sec"],
+                        actions=ev.get("actions", []),
+                        key_objects_or_code=ev.get("key_objects_or_code", []),
+                        step_type=ev.get("step_type", "demonstration"),
+                        confidence=ev.get("confidence", 0.7),
+                        frames_used=ev.get("frames_used", 0),
+                    )
+                    for i, ev in enumerate(cached.get("events", []))
+                ]
+                if cached_events:
+                    raw_frames_total += int(cached.get("raw_scanned", 0))
+                    frames_inspected_total += int(cached.get("frames_inspected", 0))
+                    peak_vram_gb = max(peak_vram_gb, float(cached.get("peak_vram_gb", 0.0)))
+                    all_events.extend(cached_events)
+                    continue
+            except Exception:
+                pass
 
         keyframes, raw_scanned, change_peaks, eff_start, eff_end = sample_window_keyframes(
             video_path=vp_str,
@@ -589,17 +661,8 @@ def recognize_fine_events(
         raw_frames_total += raw_scanned
         frames_inspected_total += len(keyframes)
 
-        local_chunks = _extract_local_chunks(chunks, eff_start, eff_end)
-        if not local_chunks and win.get("transcript_excerpt"):
-            local_chunks = [
-                TranscriptChunk(
-                    start_sec=w_start,
-                    end_sec=w_end,
-                    text=str(win["transcript_excerpt"]),
-                )
-            ]
-
         win_events: list[FineEvent] = []
+        win_vram = 0.0
         if use_vlm and keyframes:
             try:
                 win_events, win_vram = _run_vlm_on_window(
@@ -611,11 +674,12 @@ def recognize_fine_events(
                     user_query=user_query,
                     focus=focus,
                     event_counter_start=len(all_events) + 1,
+                    max_pixels=max_pixels,
                 )
                 peak_vram_gb = max(peak_vram_gb, win_vram)
             except Exception as exc:
                 warnings.append(
-                    f"VLM fine pass failed on {win.get('window_id', '?')} ({type(exc).__name__}: {exc}); "
+                    f"VLM fine pass failed on {win_id} ({type(exc).__name__}: {exc}); "
                     "used CPU visual+ASR fallback."
                 )
 
@@ -629,6 +693,25 @@ def recognize_fine_events(
                 change_peaks=change_peaks,
                 event_counter_start=len(all_events) + 1,
             )
+
+        if use_cache and win_events and vp_str and Path(vp_str).exists():
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                win_cache_file.write_text(
+                    json.dumps(
+                        {
+                            "raw_scanned": raw_scanned,
+                            "frames_inspected": len(keyframes),
+                            "peak_vram_gb": win_vram,
+                            "events": [e.to_dict() for e in win_events],
+                        },
+                        indent=2,
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
 
         all_events.extend(win_events)
 

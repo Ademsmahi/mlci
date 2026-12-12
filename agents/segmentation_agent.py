@@ -9,8 +9,10 @@ shortlisted windows to Agent 2.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -24,6 +26,12 @@ from agents.schemas import (
     CandidateWindow,
     SegmentationResult,
     TranscriptChunk,
+)
+from models.model_manager import (
+    _preload_cuda12_libs,
+    get_model_manager,
+    get_whisper_size,
+    is_cuda_available,
 )
 
 DEFAULT_RESULTS_DIR = Path("results")
@@ -247,21 +255,41 @@ def _transcribe_with_asr(
             if decoded_audio is not None:
                 audio_input = decoded_audio
 
-            use_cuda = False
-            if importlib.util.find_spec("torch") is not None:
-                import torch
+            # Single-owner GPU lifecycle: unload VLM before loading Whisper
+            mgr = get_model_manager()
+            mgr.unload()
+            w_size = get_whisper_size()
+            force_cpu = os.environ.get("MLCI_WHISPER_DEVICE", "").lower() == "cpu"
+            attempts = (
+                [("cpu", "int8", 1)]
+                if (force_cpu or not is_cuda_available())
+                else [("cuda", "int8_float16", 5), ("cpu", "int8", 1)]
+            )
 
-                use_cuda = bool(torch.cuda.is_available())
-            device = "cuda" if use_cuda else "cpu"
-            compute_type = "float16" if use_cuda else "int8"
-            model = WhisperModel("tiny", device=device, compute_type=compute_type)
-            segments, _ = model.transcribe(audio_input, beam_size=1)
-            chunks = [
-                TranscriptChunk(start_sec=float(s.start), end_sec=float(s.end), text=s.text)
-                for s in segments
-                if s.text and s.text.strip()
-            ]
-            return _normalize_transcript(chunks), "faster_whisper:tiny"
+            last_exc: Exception | None = None
+            for device, compute_type, beam_size in attempts:
+                try:
+                    if device == "cuda":
+                        _preload_cuda12_libs()
+                    model = WhisperModel(w_size, device=device, compute_type=compute_type)
+                    segments, _ = model.transcribe(
+                        audio_input,
+                        vad_filter=True,
+                        beam_size=beam_size,
+                    )
+                    chunks = [
+                        TranscriptChunk(start_sec=float(s.start), end_sec=float(s.end), text=s.text)
+                        for s in segments
+                        if s.text and s.text.strip()
+                    ]
+                    del model
+                    mgr.unload()
+                    return _normalize_transcript(chunks), f"faster_whisper:{w_size}"
+                except Exception as exc:
+                    last_exc = exc
+                    mgr.unload()
+            if last_exc is not None and warnings is not None:
+                warnings.append(f"faster-whisper failed ({type(last_exc).__name__}: {last_exc})")
         except Exception as exc:
             if warnings is not None:
                 warnings.append(f"faster-whisper failed ({type(exc).__name__}: {exc})")
@@ -391,13 +419,15 @@ def detect_visual_boundaries(
     min_segment_sec: float = 20.0,
     sensitivity_sigma: float = 1.25,
     min_change_threshold: float = 0.18,
+    cache_dir: str | Path | None = None,
 ) -> tuple[list[float], float, list[tuple[float, float]]]:
     """
     Detect shot, slide, and screen-transition boundaries using lightweight OpenCV cues.
 
     Combines normalized HSV histogram distance (sensitive to slide/IDE/terminal palette
     changes) with grayscale frame difference (sensitive to layout/scroll changes) at
-    low sampling FPS without loading any VLM into memory.
+    low sampling FPS without loading any VLM into memory. Results are cached by file
+    fingerprint when `cache_dir` is provided so repeat runs take <10 ms.
 
     Returns:
         (boundary_timestamps_sec, detected_duration_sec, timeline_change_scores)
@@ -405,6 +435,31 @@ def detect_visual_boundaries(
     vp = Path(video_path)
     if not vp.exists() or not vp.is_file():
         return [], 0.0, []
+
+    cache_file: Path | None = None
+    if cache_dir is not None:
+        st = vp.stat()
+        key_raw = json.dumps(
+            [
+                st.st_size,
+                st.st_mtime_ns,
+                round(float(sample_fps), 3),
+                round(float(min_segment_sec), 2),
+                round(float(sensitivity_sigma), 3),
+                round(float(min_change_threshold), 3),
+            ]
+        ).encode()
+        cache_file = Path(cache_dir) / f"probe_{hashlib.sha1(key_raw).hexdigest()[:10]}.json"
+        if cache_file.exists():
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                return (
+                    [float(t) for t in cached.get("boundaries", [])],
+                    float(cached.get("duration_sec", 0.0)),
+                    [(float(ts), float(sc)) for ts, sc in cached.get("scores", [])],
+                )
+            except Exception:
+                pass
 
     cap = cv2.VideoCapture(str(vp))
     if not cap.isOpened():
@@ -435,11 +490,11 @@ def detect_visual_boundaries(
                     continue
 
                 timestamp_sec = frame_idx / native_fps
-                small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+                small = cv2.resize(frame, (96, 54), interpolation=cv2.INTER_AREA)
                 hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
                 gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-                hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+                hist = cv2.calcHist([hsv], [0, 1], None, [8, 8], [0, 180, 0, 256])
                 cv2.normalize(hist, hist, alpha=0.0, beta=1.0, norm_type=cv2.NORM_MINMAX)
 
                 if prev_hist is not None and prev_gray is not None:
@@ -481,7 +536,24 @@ def detect_visual_boundaries(
             boundaries.append(round(ts, 2))
             last_boundary = ts
 
-    return boundaries, round(duration_sec, 2), scores
+    rounded_dur = round(duration_sec, 2)
+    if cache_file is not None:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "boundaries": boundaries,
+                        "duration_sec": rounded_dur,
+                        "scores": scores,
+                    }
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    return boundaries, rounded_dur, scores
 
 
 def _query_keywords(user_query: str) -> set[str]:
@@ -678,6 +750,7 @@ def segment_video_coarse(
         vp_str,
         sample_fps=sample_fps,
         min_segment_sec=min_segment_sec,
+        cache_dir=Path(results_dir) / "cache" / resolved_id,
     )
     resolved_duration = (
         detected_dur

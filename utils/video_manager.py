@@ -336,7 +336,11 @@ def download_youtube_video(
             "quiet": False,
             "no_warnings": False,
             "noplaylist": True,
-            "format": f"bv*[height<={int(max_height)}][ext=mp4],ba[ext=m4a]",
+            # Prefer H.264 (avc1) for ~5x faster OpenCV decoding; fall back to any MP4 + M4A
+            "format": (
+                f"bv*[vcodec^=avc1][height<={int(max_height)}][ext=mp4]/"
+                f"bv*[height<={int(max_height)}][ext=mp4],ba[ext=m4a]"
+            ),
             "outtmpl": tmpl,
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:

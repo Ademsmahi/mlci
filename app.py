@@ -12,6 +12,7 @@ from agents.event_recognition_agent import recognize_fine_events
 from agents.schemas import VALID_DETAIL_LEVELS, VALID_FOCUSES, VALID_OUTPUT_FORMATS
 from agents.segmentation_agent import segment_video_coarse
 from agents.synthesis_agent import run_3agent_pipeline, synthesize_and_verify
+from models.model_manager import get_model_manager, preload_vlm
 from models.qwen_baseline import (
     DEFAULT_RESULTS_DIR,
     evaluate_monolithic_video,
@@ -320,6 +321,21 @@ def _render_sidebar(videos: list[dict[str, Any]], device_info: dict[str, Any]) -
             value=not device_info["cuda_available"],
             key="cfg_force_mock",
         )
+        mgr = get_model_manager()
+        if device_info["cuda_available"]:
+            if mgr.is_vlm_loaded:
+                st.success(
+                    f"VLM Preloaded (`4-bit={mgr.load_in_4bit}`, {mgr.vlm_load_time_sec}s)"
+                )
+            elif st.button("⚡ Preload Qwen2.5-VL-7B Now", use_container_width=True):
+                with st.spinner("Preloading Qwen2.5-VL-7B (4-bit NF4 + SDPA)..."):
+                    try:
+                        info = preload_vlm()
+                        st.success(
+                            f"Preloaded in {info['load_time_sec']}s (4-bit={info['load_in_4bit']})"
+                        )
+                    except Exception as exc:
+                        st.error(f"Preload failed: {exc}")
 
         st.divider()
         st.subheader("🧩 Agent 1: Segmentation Settings")
@@ -333,7 +349,7 @@ def _render_sidebar(videos: list[dict[str, Any]], device_info: dict[str, Any]) -
             "Coarse Sample FPS",
             min_value=0.5,
             max_value=2.0,
-            value=1.0,
+            value=0.5,
             step=0.5,
             key="cfg_agent1_fps",
         )
@@ -350,18 +366,18 @@ def _render_sidebar(videos: list[dict[str, Any]], device_info: dict[str, Any]) -
         st.subheader("🔬 Agent 2: Fine Recognition Settings")
         st.slider(
             "Fine Sample FPS",
-            min_value=1.0,
-            max_value=4.0,
-            value=2.0,
+            min_value=0.5,
+            max_value=3.0,
+            value=1.5,
             step=0.5,
             key="cfg_agent2_fps",
         )
         st.slider(
             "Max Keyframes / Window",
-            min_value=8,
-            max_value=32,
-            value=16,
-            step=4,
+            min_value=4,
+            max_value=24,
+            value=8,
+            step=2,
             key="cfg_agent2_max_frames",
         )
         st.slider(
@@ -373,9 +389,9 @@ def _render_sidebar(videos: list[dict[str, Any]], device_info: dict[str, Any]) -
             key="cfg_agent2_pad",
         )
         fine_pixel_choices = {
-            "336 x 336 (Fine Default)": 336 * 336,
+            "256 x 256 (Fast T4 Default)": 256 * 256,
+            "336 x 336 (Fine Detail)": 336 * 336,
             "448 x 448 (High Detail)": 448 * 448,
-            "256 x 256 (Fast)": 256 * 256,
         }
         fine_pixel_label = st.selectbox(
             "Fine Pixels per Frame",
@@ -659,7 +675,7 @@ def main() -> None:
                             focus=str(st.session_state.get("cfg_agent1_focus", "practical_demos")),
                             video_id=video_id,
                             duration_sec=selected.get("duration_sec"),
-                            sample_fps=float(st.session_state.get("cfg_agent1_fps", 1.0)),
+                            sample_fps=float(st.session_state.get("cfg_agent1_fps", 0.5)),
                             min_confidence=float(st.session_state.get("cfg_agent1_min_conf", 0.30)),
                             ground_truth_events=selected.get("ground_truth_events"),
                         )
@@ -684,7 +700,7 @@ def main() -> None:
                                 focus=str(st.session_state.get("cfg_agent1_focus", "practical_demos")),
                                 video_id=video_id,
                                 duration_sec=selected.get("duration_sec"),
-                                sample_fps=float(st.session_state.get("cfg_agent1_fps", 1.0)),
+                                sample_fps=float(st.session_state.get("cfg_agent1_fps", 0.5)),
                                 min_confidence=float(st.session_state.get("cfg_agent1_min_conf", 0.30)),
                                 ground_truth_events=selected.get("ground_truth_events"),
                             )
@@ -695,9 +711,9 @@ def main() -> None:
                             agent1_result=a1_input,
                             video_path=raw_path,
                             video_id=video_id,
-                            fine_fps=float(st.session_state.get("cfg_agent2_fps", 2.0)),
-                            max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 16)),
-                            max_pixels=int(st.session_state.get("cfg_agent2_max_pixels", 336 * 336)),
+                            fine_fps=float(st.session_state.get("cfg_agent2_fps", 1.5)),
+                            max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 8)),
+                            max_pixels=int(st.session_state.get("cfg_agent2_max_pixels", 256 * 256)),
                             pad_sec=float(st.session_state.get("cfg_agent2_pad", 4.0)),
                             force_cpu_mode=bool(st.session_state.get("cfg_force_mock", False)),
                             ground_truth_events=selected.get("ground_truth_events"),
@@ -727,7 +743,7 @@ def main() -> None:
                                 output_format=str(st.session_state.get("cfg_agent3_format", "markdown")),
                                 video_id=video_id,
                                 duration_sec=selected.get("duration_sec"),
-                                sample_fps=float(st.session_state.get("cfg_agent1_fps", 1.0)),
+                                sample_fps=float(st.session_state.get("cfg_agent1_fps", 0.5)),
                                 min_confidence=float(st.session_state.get("cfg_agent1_min_conf", 0.30)),
                                 fine_fps=float(st.session_state.get("cfg_agent2_fps", 2.0)),
                                 max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 16)),
@@ -772,11 +788,11 @@ def main() -> None:
                             output_format=str(st.session_state.get("cfg_agent3_format", "markdown")),
                             video_id=video_id,
                             duration_sec=selected.get("duration_sec"),
-                            sample_fps=float(st.session_state.get("cfg_agent1_fps", 1.0)),
+                            sample_fps=float(st.session_state.get("cfg_agent1_fps", 0.5)),
                             min_confidence=float(st.session_state.get("cfg_agent1_min_conf", 0.30)),
-                            fine_fps=float(st.session_state.get("cfg_agent2_fps", 2.0)),
-                            max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 16)),
-                            max_pixels=int(st.session_state.get("cfg_agent2_max_pixels", 336 * 336)),
+                            fine_fps=float(st.session_state.get("cfg_agent2_fps", 1.5)),
+                            max_frames_per_window=int(st.session_state.get("cfg_agent2_max_frames", 8)),
+                            max_pixels=int(st.session_state.get("cfg_agent2_max_pixels", 256 * 256)),
                             pad_sec=float(st.session_state.get("cfg_agent2_pad", 4.0)),
                             force_cpu_mode=bool(st.session_state.get("cfg_force_mock", False)),
                             ground_truth_events=selected.get("ground_truth_events"),

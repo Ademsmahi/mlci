@@ -32,11 +32,16 @@ from agents.schemas import (
     SynthesisResult,
     VerifiedEvent,
 )
-from agents.segmentation_agent import DEFAULT_RESULTS_DIR, segment_video_coarse
-from models.qwen_baseline import (
-    _load_qwen_model,
-    _parse_model_json_output,
+from agents.segmentation_agent import (
+    DEFAULT_RESULTS_DIR,
+    load_or_generate_transcript,
+    segment_video_coarse,
+)
+from models.model_manager import (
+    get_model_manager,
     is_cuda_available,
+    missing_identifiers,
+    parse_json_salvage,
 )
 from utils.video_manager import format_timestamp
 
@@ -182,10 +187,17 @@ def _deduplicate_and_order_events(
             wid = str(normalized.get("source_window_id", "")).strip()
             normalized["source_window_ids"] = [wid] if wid else []
 
-        if merged and _should_merge(merged[-1], normalized):
-            merged[-1] = _merge_two_events(merged[-1], normalized)
-            merges_count += 1
-        else:
+        merged_into_existing = False
+        for k_idx in range(len(merged) - 1, max(-1, len(merged) - 5), -1):
+            candidate = merged[k_idx]
+            if _should_merge(candidate, normalized):
+                merged[k_idx] = _merge_two_events(candidate, normalized)
+                merges_count += 1
+                merged_into_existing = True
+                break
+            if float(normalized.get("start_sec", 0.0)) - float(candidate.get("end_sec", 0.0)) > 15.0:
+                break
+        if not merged_into_existing:
             merged.append(normalized)
 
     # Resolve any remaining minor seam overlap between distinct consecutive events
@@ -208,8 +220,8 @@ def _find_boundary_transition(
     target_sec: float,
     min_bound: float,
     max_bound: float,
-    radius_sec: float = 2.5,
-    sample_fps: float = 4.0,
+    radius_sec: float = 2.0,
+    sample_fps: float = 3.0,
 ) -> tuple[float | None, int]:
     """Re-sample frames locally around `target_sec` to snap ambiguous cuts to sharp visual changes."""
     lo = max(min_bound, target_sec - radius_sec)
@@ -236,7 +248,7 @@ def _find_boundary_transition(
             if ok and frame is not None:
                 frames_read += 1
                 gray = cv2.cvtColor(
-                    cv2.resize(frame, (128, 72), interpolation=cv2.INTER_AREA),
+                    cv2.resize(frame, (64, 36), interpolation=cv2.INTER_AREA),
                     cv2.COLOR_BGR2GRAY,
                 )
                 ts = round(f_idx / native_fps, 2)
@@ -258,7 +270,7 @@ def _refine_ambiguous_boundaries(
     video_path: str | Path,
     duration_sec: float,
 ) -> tuple[int, int]:
-    """Re-sample boundary neighborhoods on disk to tighten start/end timestamps."""
+    """Re-sample only outer/cross-window ambiguous boundaries to keep Agent 3 fast."""
     vp = Path(video_path) if video_path else None
     if not vp or not vp.exists() or not vp.is_file() or not events:
         return 0, 0
@@ -281,23 +293,32 @@ def _refine_ambiguous_boundaries(
             prev_end = float(events[idx - 1]["end_sec"]) if idx > 0 else 0.0
             next_start = float(events[idx + 1]["start_sec"]) if idx + 1 < len(events) else bound_dur
 
-            changed = False
-            new_s, n1 = _find_boundary_transition(
-                cap, native_fps, bound_dur, s, min_bound=prev_end, max_bound=e - 1.0
-            )
-            frames_checked += n1
-            if new_s is not None and prev_end <= new_s < e - 1.0:
-                ev["start_sec"] = round(new_s, 2)
-                s = float(ev["start_sec"])
-                changed = True
+            curr_wins = set(ev.get("source_window_ids") or [])
+            prev_wins = set(events[idx - 1].get("source_window_ids") or []) if idx > 0 else set()
+            next_wins = set(events[idx + 1].get("source_window_ids") or []) if idx + 1 < len(events) else set()
 
-            new_e, n2 = _find_boundary_transition(
-                cap, native_fps, bound_dur, e, min_bound=s + 1.0, max_bound=next_start
-            )
-            frames_checked += n2
-            if new_e is not None and s + 1.0 < new_e <= next_start:
-                ev["end_sec"] = round(new_e, 2)
-                changed = True
+            check_start = (idx == 0) or (curr_wins != prev_wins)
+            check_end = (idx == len(events) - 1) or (curr_wins != next_wins)
+
+            changed = False
+            if check_start:
+                new_s, n1 = _find_boundary_transition(
+                    cap, native_fps, bound_dur, s, min_bound=prev_end, max_bound=e - 1.0
+                )
+                frames_checked += n1
+                if new_s is not None and prev_end <= new_s < e - 1.0:
+                    ev["start_sec"] = round(new_s, 2)
+                    s = float(ev["start_sec"])
+                    changed = True
+
+            if check_end:
+                new_e, n2 = _find_boundary_transition(
+                    cap, native_fps, bound_dur, e, min_bound=s + 1.0, max_bound=next_start
+                )
+                frames_checked += n2
+                if new_e is not None and s + 1.0 < new_e <= next_start:
+                    ev["end_sec"] = round(new_e, 2)
+                    changed = True
 
             ev["boundary_refined"] = changed
             if changed:
@@ -422,28 +443,26 @@ def _review_with_vlm(
     focus: str,
     detail_level: str,
     shortlisted_windows: Sequence[dict[str, Any]],
+    transcript_evidence: str = "",
     pad_tolerance_sec: float = 5.0,
+    max_pixels: int = 256 * 256,
 ) -> tuple[list[dict[str, Any]] | None, float, int]:
-    """Have Qwen2.5-VL review the candidate timeline + midpoint frames on CUDA."""
-    import torch
-
+    """Have Qwen2.5-VL review the candidate timeline + midpoint frames via ModelManager."""
+    mgr = get_model_manager()
     vp = Path(video_path) if video_path else None
     rep_frames = (
-        _sample_representative_frames(vp, events)
+        _sample_representative_frames(vp, events, max_pixels=max_pixels)
         if (vp and vp.exists() and vp.is_file())
         else []
     )
-    model, processor = _load_qwen_model()
+    mgr.load_vlm()
 
-    content: list[dict[str, Any]] = []
-    pil_images: list[Image.Image] = []
-    for idx, (ts, img) in enumerate(rep_frames):
-        content.append({"type": "text", "text": f"Candidate Step {idx + 1} Midpoint (t={ts:.1f}s):"})
-        content.append({"type": "image", "image": img})
-        pil_images.append(img)
+    labels = [f"Candidate Step {idx + 1} Midpoint (t={ts:.1f}s):" for idx, (ts, _) in enumerate(rep_frames)]
+    pil_images = [img for _, img in rep_frames]
 
-    compact_timeline = [
-        {
+    compact_timeline = []
+    for ev in events:
+        entry: dict[str, Any] = {
             "event_title": ev["event_title"],
             "start_sec": ev["start_sec"],
             "end_sec": ev["end_sec"],
@@ -451,41 +470,44 @@ def _review_with_vlm(
             "key_objects_or_code": ev.get("key_objects_or_code", []),
             "step_type": ev.get("step_type", "demonstration"),
         }
-        for ev in events
-    ]
+        if transcript_evidence:
+            unheard = missing_identifiers(
+                f"{ev['event_title']}. {' '.join(ev.get('actions') or [])}",
+                transcript_evidence,
+            )
+            if unheard:
+                entry["verify_on_screen_terms"] = unheard[:5]
+        compact_timeline.append(entry)
+
     prompt = (
         "You are Agent 3 (Synthesis & Verification Agent).\n"
         f"User Query: {user_query}\n"
         f"Focus: {focus} | Detail Level: {detail_level}\n"
         f"Candidate Timeline JSON:\n{json.dumps(compact_timeline, indent=2)}\n\n"
-        "Verify strict chronological order, remove any off-focus/duplicate steps, tighten "
-        "event_title and actions concisely, and keep every start_sec/end_sec grounded inside "
-        "the candidate intervals.\n"
+        "Verify strict chronological order, remove any off-focus/duplicate steps, reject any "
+        "verify_on_screen_terms not visible on the frames, tighten event_title and actions, "
+        "and keep every start_sec/end_sec grounded inside the candidate intervals.\n"
         "Return ONLY valid JSON:\n"
         '{"events": [{"event_title": "...", "start_sec": 0.0, "end_sec": 0.0, '
         '"actions": ["..."], "key_objects_or_code": ["..."], "step_type": "..."}]}'
     )
-    content.append({"type": "text", "text": prompt})
 
-    messages = [{"role": "user", "content": content}]
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    inputs = processor(
-        text=[text],
-        images=pil_images if pil_images else None,
-        padding=True,
-        return_tensors="pt",
-    ).to(model.device)
-
-    torch.cuda.reset_peak_memory_stats()
-    with torch.inference_mode():
-        generated_ids = model.generate(**inputs, max_new_tokens=1024, do_sample=False)
-    peak_vram_gb = float(torch.cuda.max_memory_allocated() / (1024**3))
-
-    trimmed = [out_ids[len(in_ids) :] for in_ids, out_ids in zip(inputs.input_ids, generated_ids)]
-    raw_text = processor.batch_decode(
-        trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False
-    )[0]
-    parsed = _parse_model_json_output(raw_text)
+    mgr.reset_peak()
+    raw_text = mgr.generate(
+        prompt=prompt,
+        images=pil_images,
+        labels=labels,
+        max_new_tokens=900,
+        max_pixels=max_pixels,
+    )
+    peak_vram_gb = mgr.peak_gb()
+    parsed_obj = parse_json_salvage(raw_text)
+    if isinstance(parsed_obj, dict):
+        parsed = parsed_obj.get("events", [])
+    elif isinstance(parsed_obj, list):
+        parsed = parsed_obj
+    else:
+        parsed = []
 
     verified_list: list[dict[str, Any]] = []
     for item in parsed:
@@ -587,6 +609,14 @@ def synthesize_and_verify(
     vlm_frames_checked = 0
     use_vlm = not force_cpu_mode and is_cuda_available() and bool(ordered_events)
 
+    chunks, _ = load_or_generate_transcript(
+        video_id=resolved_id,
+        video_path="",
+        results_dir=out_dir,
+        allow_mock_transcript=False,
+    )
+    transcript_evidence = " ".join(c.text for c in chunks)
+
     if use_vlm:
         try:
             vlm_events, vlm_vram, vlm_frames = _review_with_vlm(
@@ -596,6 +626,7 @@ def synthesize_and_verify(
                 focus=focus,
                 detail_level=resolved_detail,
                 shortlisted_windows=shortlisted,
+                transcript_evidence=transcript_evidence,
                 pad_tolerance_sec=pad_tolerance_sec,
             )
             peak_vram_gb = max(peak_vram_gb, vlm_vram)
@@ -664,6 +695,17 @@ def synthesize_and_verify(
     a3_time = time.perf_counter() - t0
     a2_frames = int(agent2_result.get("frames_inspected", 0) or 0)
 
+    unheard_terms_count = 0
+    if transcript_evidence:
+        prefix_re = re.compile(
+            r"^(?:setup or config|code editing|command execution|debugging|verification|demonstration|explanation)\s*:\s*",
+            flags=re.IGNORECASE,
+        )
+        for ve in verified_events:
+            clean_title = prefix_re.sub("", ve.title)
+            if missing_identifiers(f"{clean_title}. {' '.join(ve.actions)}", transcript_evidence):
+                unheard_terms_count += 1
+
     mode = "qwen2.5-vl-7b-verified" if use_vlm and not warnings else "deterministic_alignment+boundary_check"
     grounding_report = {
         "input_fine_events": len(raw_events),
@@ -673,6 +715,7 @@ def synthesize_and_verify(
         "boundaries_refined": refined_count,
         "chronological_order_valid": chronological_ok,
         "all_timestamps_grounded": all_grounded,
+        "events_with_unheard_terms": unheard_terms_count,
     }
 
     result_obj = SynthesisResult(
@@ -710,19 +753,20 @@ def run_3agent_pipeline(
     output_format: str = "markdown",
     video_id: str | None = None,
     duration_sec: float | None = None,
-    sample_fps: float = 1.0,
+    sample_fps: float = 0.5,
     min_segment_sec: float = 20.0,
     min_confidence: float = 0.30,
-    fine_fps: float = 2.0,
-    max_frames_per_window: int = 16,
-    max_pixels: int = 336 * 336,
+    fine_fps: float = 1.5,
+    max_frames_per_window: int = 8,
+    max_pixels: int = 256 * 256,
     pad_sec: float = 4.0,
     force_cpu_mode: bool = False,
+    preload_model: bool = True,
     transcript_chunks: Sequence[Any] | None = None,
     ground_truth_events: Sequence[dict[str, Any]] | None = None,
     results_dir: str | Path = DEFAULT_RESULTS_DIR,
 ) -> dict[str, Any]:
-    """Run Agent 1 -> Agent 2 -> Agent 3 end-to-end and return all stage outputs."""
+    """Run Agent 1 -> Agent 2 -> Agent 3 end-to-end (optionally preloading VLM on CUDA)."""
     a1 = segment_video_coarse(
         video_path=video_path,
         user_query=user_query,
@@ -736,6 +780,8 @@ def run_3agent_pipeline(
         ground_truth_events=ground_truth_events,
         results_dir=results_dir,
     )
+    if preload_model and not force_cpu_mode and is_cuda_available():
+        get_model_manager().load_vlm()
     a2 = recognize_fine_events(
         agent1_result=a1,
         video_path=video_path,

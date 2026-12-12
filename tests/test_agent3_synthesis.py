@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from agents.synthesis_agent import run_3agent_pipeline, synthesize_and_verify
+from models.model_manager import missing_identifiers, parse_json_salvage
 
 
 def _write_sharp_cut_mp4(dest: Path, cut_sec: float = 15.0, total_sec: float = 30.0, fps: float = 4.0) -> None:
@@ -236,6 +237,24 @@ class TestAgent3Synthesis(unittest.TestCase):
             persisted = json.loads((tmp_path / "agent3_summary_pipe_e2e.json").read_text(encoding="utf-8"))
             self.assertEqual(persisted["model_or_system"], "3-Agent-Pipeline")
             self.assertGreaterEqual(len(persisted["events"]), 1)
+
+    def test_truncated_json_salvage_and_missing_identifiers(self) -> None:
+        truncated = (
+            '```json\n{"events": [{"event_title": "Step 1", "start_sec": 10, "end_sec": 20}, '
+            '{"event_title": "Step 2", "start_sec": 20, "end_sec": 30'
+        )
+        salvaged = parse_json_salvage(truncated)
+        self.assertIsInstance(salvaged, list)
+        self.assertGreaterEqual(len(salvaged), 1)
+        self.assertEqual(salvaged[0]["event_title"], "Step 1")
+
+        unheard = missing_identifiers(
+            "Deployed Kubernetes Pod v2.1 using Docker Compose",
+            "We deployed with Docker Compose in the terminal.",
+        )
+        self.assertIn("Kubernetes", unheard)
+        self.assertIn("v2.1", unheard)
+        self.assertNotIn("Docker", unheard)
 
 
 if __name__ == "__main__":

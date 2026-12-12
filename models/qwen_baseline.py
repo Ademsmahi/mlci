@@ -3,29 +3,19 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 from pathlib import Path
 from typing import Any
 
+from models.model_manager import (
+    get_model_manager,
+    is_cuda_available,
+    parse_json_salvage,
+)
+
 MODEL_ID = "Qwen/Qwen2.5-VL-7B-Instruct"
 SYSTEM_LABEL = "Qwen2.5-VL-7B-Monolithic"
 DEFAULT_RESULTS_DIR = Path("results")
-
-_MODEL_CACHE: dict[str, Any] = {
-    "model": None,
-    "processor": None,
-}
-
-
-def is_cuda_available() -> bool:
-    """Return True only when PyTorch is installed and a CUDA GPU is available."""
-    try:
-        import torch
-
-        return bool(torch.cuda.is_available())
-    except ImportError:
-        return False
 
 
 def get_runtime_device_info() -> dict[str, Any]:
@@ -183,49 +173,20 @@ def _run_mock_mode(
 
 
 def _parse_model_json_output(raw_text: str) -> list[dict[str, Any]]:
-    """Extract and parse the JSON events array from Qwen2.5-VL's response."""
-    cleaned = raw_text.strip()
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, flags=re.IGNORECASE)
-    if fence_match:
-        cleaned = fence_match.group(1).strip()
-
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError:
-        obj_match = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", cleaned)
-        if not obj_match:
-            return [{"start_sec": 0.0, "end_sec": 0.0, "summary": cleaned[:500]}]
-        try:
-            parsed = json.loads(obj_match.group(1))
-        except json.JSONDecodeError:
-            return [{"start_sec": 0.0, "end_sec": 0.0, "summary": cleaned[:500]}]
-
+    """Extract and parse the JSON events array from Qwen2.5-VL's response (with salvage)."""
+    parsed = parse_json_salvage(raw_text)
     if isinstance(parsed, dict):
         events = parsed.get("events", [])
         return events if isinstance(events, list) else []
     if isinstance(parsed, list):
         return parsed
-    return []
+    cleaned = raw_text.strip()
+    return [{"start_sec": 0.0, "end_sec": 0.0, "summary": cleaned[:500]}] if cleaned else []
 
 
 def _load_qwen_model() -> tuple[Any, Any]:
-    """Lazy-load and cache Qwen2.5-VL-7B-Instruct and its AutoProcessor."""
-    if _MODEL_CACHE["model"] is not None and _MODEL_CACHE["processor"] is not None:
-        return _MODEL_CACHE["model"], _MODEL_CACHE["processor"]
-
-    import torch
-    from transformers import AutoProcessor, Qwen2_5_VLForConditionalGeneration
-
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        MODEL_ID,
-        torch_dtype=dtype,
-        device_map="auto",
-    )
-    processor = AutoProcessor.from_pretrained(MODEL_ID)
-    _MODEL_CACHE["model"] = model
-    _MODEL_CACHE["processor"] = processor
-    return model, processor
+    """Load and cache Qwen2.5-VL-7B-Instruct via the shared single-owner ModelManager."""
+    return get_model_manager().load_vlm()
 
 
 def evaluate_monolithic_video(
